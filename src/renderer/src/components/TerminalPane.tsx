@@ -23,6 +23,25 @@ export function TerminalPane({ id, active, onExit, kind = 'claude' }: Props): JS
   const fitRef = useRef<FitAddon | null>(null)
   const [dead, setDead] = useState(false)
   const [dragover, setDragover] = useState(false)
+  // Screenshots attached to the message currently being typed. The terminal can
+  // only show their temp-file path, so we preview them in a small floating tray.
+  // Cleared when the message is sent (Enter).
+  const [attachments, setAttachments] = useState<Attachment[]>([])
+  const [zoomed, setZoomed] = useState<Attachment | null>(null)
+
+  /** Save an image, type its path into the session, and show it in the tray. */
+  const attachImage = useCallback(
+    async (file: File): Promise<void> => {
+      const payload = await fileToImagePayload(file)
+      const savedPath = await window.hub.saveImage(payload)
+      window.hub.writeTab(id, savedPath + ' ')
+      setAttachments((prev) => [
+        ...prev,
+        { key: savedPath, path: savedPath, dataUrl: payload.dataUrl ?? '' }
+      ])
+    },
+    [id]
+  )
 
   // Force xterm to RE-MEASURE the character cell, then refit + repaint.
   //
@@ -231,9 +250,7 @@ export function TerminalPane({ id, active, onExit, kind = 'claude' }: Props): JS
       if (!file) return // text (or nothing) → let xterm handle the paste
       e.preventDefault()
       try {
-        const payload = await fileToImagePayload(file)
-        const savedPath = await window.hub.saveImage(payload)
-        window.hub.writeTab(id, savedPath + ' ')
+        await attachImage(file)
       } catch {
         /* ignore unreadable clipboard image */
       }
@@ -242,7 +259,12 @@ export function TerminalPane({ id, active, onExit, kind = 'claude' }: Props): JS
     term.textarea?.addEventListener('paste', onPaste, true)
 
     // UI keystrokes → pty.
-    const keySub = term.onData((data) => window.hub.writeTab(id, data))
+    // A bare Enter sends the message, so the attached screenshots are no longer
+    // "pending" — clear the preview tray.
+    const keySub = term.onData((data) => {
+      window.hub.writeTab(id, data)
+      if (data === '\r') setAttachments((prev) => (prev.length ? [] : prev))
+    })
     // pty output → UI.
     const offData = window.hub.onTabData(({ id: tid, data }) => {
       if (tid === id) term.write(data)
@@ -307,10 +329,8 @@ export function TerminalPane({ id, active, onExit, kind = 'claude' }: Props): JS
     const files = Array.from(e.dataTransfer.files).filter((f) => f.type.startsWith('image/'))
     for (const f of files) {
       try {
-        const payload = await fileToImagePayload(f)
-        const savedPath = await window.hub.saveImage(payload)
-        // Type the path into the live session so Claude can read the image.
-        window.hub.writeTab(id, savedPath + ' ')
+        // Types the path into the live session so Claude can read the image.
+        await attachImage(f)
       } catch {
         /* ignore bad drop */
       }
@@ -330,6 +350,37 @@ export function TerminalPane({ id, active, onExit, kind = 'claude' }: Props): JS
       style={dragover ? { outline: '3px dashed #ff89bd', outlineOffset: '-8px' } : undefined}
     >
       <div className="term-mount" ref={mountRef} />
+      {attachments.length > 0 && (
+        <div className="attach-tray" title="Screenshots attached to this message">
+          {attachments.map((a) => (
+            <div className="attach-thumb" key={a.key}>
+              <img src={a.dataUrl} alt="" onClick={() => setZoomed(a)} title={a.path} />
+              <button
+                className="attach-x"
+                title="Hide preview"
+                onClick={() => {
+                  setAttachments((prev) => prev.filter((p) => p.key !== a.key))
+                  termRef.current?.focus()
+                }}
+              >
+                ×
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      {zoomed && (
+        <div
+          className="attach-lightbox"
+          onClick={() => {
+            setZoomed(null)
+            termRef.current?.focus()
+          }}
+        >
+          <img src={zoomed.dataUrl} alt="" />
+          <div className="attach-lightbox-path">{zoomed.path}</div>
+        </div>
+      )}
       {dead && (
         <div className="term-dead">
           <div>🥀 This session ended.</div>
@@ -338,4 +389,10 @@ export function TerminalPane({ id, active, onExit, kind = 'claude' }: Props): JS
       )}
     </div>
   )
+}
+
+interface Attachment {
+  key: string
+  path: string
+  dataUrl: string
 }
